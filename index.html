@@ -1,0 +1,465 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Canvas Slide + Voice Study Studio — Verbatim Notes, PYQ Predictor &amp; Practice</title>
+<meta name="description" content="Scan lecture video slides and live audio into strict verbatim notes, scrape Canvas captions, analyze PYQs with slide cross-referencing, take cited quizzes, and practice subjective exam answers.">
+<meta name="theme-color" content="#4f46e5">
+<link rel="icon" type="image/svg+xml" href="./icon.svg">
+<link rel="manifest" href="./manifest.json">
+<link rel="stylesheet" href="./styles.css">
+<script>
+// Self-heal any old cached Service Worker on localhost so the latest app.js always runs immediately
+if ((location.hostname === 'localhost' || location.hostname === '127.0.0.1') && 'serviceWorker' in navigator) {
+  navigator.serviceWorker.getRegistrations().then(regs => regs.forEach(r => r.unregister())).catch(() => {});
+  if (window.caches) caches.keys().then(keys => keys.forEach(k => caches.delete(k))).catch(() => {});
+}
+</script>
+</head>
+<body>
+
+<div class="app-shell">
+  <!-- Sticky Header + 5 Side-Panel Tabs -->
+  <header class="site-header np">
+    <div class="header-inner">
+      <div class="header-top">
+        <div class="brand">
+          <div class="logo">CS</div>
+          <div class="brand-text">
+            <h1>Canvas Study Studio</h1>
+            <small id="modeSubtitle">Verbatim video + voice notes · PYQ predictor · Quiz &amp; practice</small>
+          </div>
+        </div>
+        <div class="header-actions">
+          <button class="ai-dot" id="btnAiStatus" title="Open AI &amp; Model Settings">
+            <span class="dot"></span><span id="aiStatusLbl">Local Mode</span>
+          </button>
+          <button class="sm" id="btnTheme" title="Toggle Light / Dark theme" aria-label="Toggle theme">🌙</button>
+          <button class="sm soft" id="btnSettings" title="API Key &amp; Settings">⚙</button>
+        </div>
+      </div>
+
+      <nav class="tabs" id="navTabs" role="tablist">
+        <button class="active" data-tab="scan" role="tab"><span class="ti">📡</span><span>Scan</span><span class="cnt" id="tabCntScan">0</span></button>
+        <button data-tab="notes" role="tab"><span class="ti">📝</span><span>Notes</span><span class="cnt" id="tabCntNotes">0</span></button>
+        <button data-tab="pyq" role="tab"><span class="ti">🎯</span><span>PYQ</span><span class="cnt" id="tabCntPyq">0</span></button>
+        <button data-tab="quiz" role="tab"><span class="ti">❓</span><span>Quiz</span><span class="cnt" id="tabCntQuiz">0</span></button>
+        <button data-tab="practice" role="tab"><span class="ti">✍️</span><span>Practice</span><span class="cnt" id="tabCntPrac">0</span></button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="main-wrap">
+    <!-- ==================== TAB 1: SCAN ==================== -->
+    <section id="tab-scan" class="tab-pane active">
+      <div id="sampleNotice" class="sample-bar hidden">
+        <div class="small"><b>✨ Pre-loaded GFTN Sample Module</b> — explore every tab right away! Add your Gemini/OpenAI key in <b>⚙ Settings</b> for live AI transcription.</div>
+        <div class="row">
+          <button class="sm" id="btnClearSample">Start Fresh</button>
+          <button class="sm soft" id="btnOpenSettingsSample">Set API Key</button>
+        </div>
+      </div>
+
+      <!-- Primary Auto-Scan Card (Video + Audio Together) -->
+      <div class="card">
+        <div class="row between">
+          <h2>Auto-Scan Video &amp; Audio</h2>
+          <span class="pill notes" id="scanCounts">0 slides · 0 voice</span>
+        </div>
+        <div class="small muted" style="margin-bottom:8px">
+          Captures <b>unique slide changes</b> AND <b>spoken audio transcripts</b> simultaneously while your lecture plays (even silently at 2× speed).
+        </div>
+
+        <div class="row">
+          <button class="p lg grow" id="btnStartScan">▶ Start Auto-Scan (Tab Video + Audio)</button>
+          <button class="lg" id="btnSnapNow" title="Capture current slide immediately">📸 Snap</button>
+        </div>
+
+        <!-- Extension-only Active Tab Button -->
+        <div class="row mt-sm" id="extActionsRow" style="display:none">
+          <button class="soft grow" id="btnExtAutoScan">🪟 Auto-Scan Active Canvas Tab</button>
+          <button class="voice-btn" id="btnExtPullCC">💬 Pull Canvas Captions</button>
+        </div>
+
+        <!-- Persistent Audio Warning (NEVER overwritten by queue updates!) -->
+        <div id="audioWarnBanner" class="banner warn hidden" style="margin-top:8px">
+          <div class="b-msg" id="audioWarnMsg"></div>
+          <div class="row">
+            <button class="sm voice-btn" id="btnFixMic">🎤 Add Mic Audio</button>
+            <button class="sm soft" id="btnFixSpeech">🗣 Free Live Speech</button>
+          </div>
+        </div>
+
+        <!-- Live Audio Telemetry & Transcript Ticker -->
+        <div class="audio-panel">
+          <div class="row between">
+            <div class="row" style="gap:5px">
+              <span class="pill" id="audioTrackBadge">🔇 Audio idle</span>
+              <span class="pill" id="chunkCountdown" style="display:none">Next chunk: 12s</span>
+            </div>
+            <div class="row">
+              <button class="sm voice-btn" id="btnFlushAudioNow" disabled title="Send buffered audio for transcription right now">⚡ Transcribe Now</button>
+              <button class="sm" id="btnToggleMic">🎤 Mic</button>
+              <button class="sm soft" id="btnToggleSpeech" title="Free Chrome live speech-to-text (no API key needed!)">🗣 Live STT</button>
+            </div>
+          </div>
+          <div class="meter-wrap"><div class="meter-bar" id="audioMeter"></div></div>
+          <div class="live-transcript" id="liveTranscriptBox">
+            <span class="muted small">Live voice transcription will appear here as audio is spoken or captured…</span>
+          </div>
+        </div>
+
+        <div id="scanStatus" class="status"></div>
+
+        <!-- Live Transcription Queue Log -->
+        <div id="queueWrap" style="display:none;margin-top:8px">
+          <div class="row between">
+            <span class="xs muted" style="font-weight:700" id="queueHeader">TRANSCRIPTION QUEUE</span>
+            <button class="sm ghost" id="btnRetryFailed" style="display:none;color:var(--err)">↻ Retry Failed</button>
+          </div>
+          <div class="queue-log" id="queueLog"></div>
+        </div>
+
+        <!-- Quick Scan Tuning -->
+        <details style="margin-top:8px">
+          <summary>Scan &amp; Audio Tuning</summary>
+          <div class="grid3" style="margin-top:6px">
+            <label class="fld">Audio Chunk Interval
+              <select id="optAudioSec">
+                <option value="8">Every 8s (Fastest)</option>
+                <option value="12" selected>Every 12s (Recommended)</option>
+                <option value="20">Every 20s</option>
+                <option value="30">Every 30s</option>
+              </select>
+            </label>
+            <label class="fld">Slide Sensitivity
+              <select id="optSlideSens">
+                <option value="12">Low (major changes)</option>
+                <option value="7" selected>Balanced</option>
+                <option value="4">High (small edits)</option>
+              </select>
+            </label>
+            <label class="fld">Speech Language
+              <select id="optSpeechLang">
+                <option value="en-US">English (US)</option>
+                <option value="en-IN">English (India)</option>
+                <option value="en-GB">English (UK)</option>
+                <option value="hi-IN">Hindi</option>
+              </select>
+            </label>
+          </div>
+          <div class="row mt-sm">
+            <label class="chk"><input type="checkbox" id="optStrictMute" checked> Mute captured tab echo (recommended)</label>
+            <label class="chk"><input type="checkbox" id="optAutoAttachVoice" checked> Auto-attach voice to active slide</label>
+          </div>
+        </details>
+      </div>
+
+      <!-- Alternative Capture Modes: File Upload + Captions + Manual Paste -->
+      <div class="grid2">
+        <!-- Upload Video / Audio File -->
+        <div class="card tight">
+          <h3>🎞 Transcribe Video or Audio File</h3>
+          <div class="small muted" style="margin-bottom:6px">Upload a recorded lecture (<code>.mp4</code>, <code>.webm</code>, <code>.mp3</code>, <code>.wav</code>, <code>.m4a</code>) for verbatim voice + slide transcription.</div>
+          <button class="full soft" id="btnUploadMedia">Choose Video / Audio File</button>
+          <input type="file" id="mediaFileInput" accept="video/*,audio/*" style="display:none">
+          <div id="mediaStatus" class="status"></div>
+        </div>
+
+        <!-- Closed Captions / Transcript Importer -->
+        <div class="card tight">
+          <h3>💬 Canvas Captions / Transcript (Instant)</h3>
+          <div class="small muted" style="margin-bottom:6px">Import <code>.vtt</code>, <code>.srt</code>, or <code>.txt</code> captions — or paste transcript text without watching the video.</div>
+          <div class="row">
+            <button class="sm grow" id="btnImportCCFile">Upload .vtt / .srt / .txt</button>
+            <button class="sm p grow" id="btnPasteCCModal">Paste Transcript</button>
+            <input type="file" id="ccFileInput" accept=".vtt,.srt,.txt,.md" style="display:none">
+          </div>
+          <div id="ccStatus" class="status"></div>
+        </div>
+      </div>
+
+      <!-- Manual Snap / Drag-and-Drop / Ctrl+V Fallback -->
+      <div class="card tight">
+        <div class="row between" style="margin-bottom:6px">
+          <h3 style="margin:0">🖼 Manual Slide Paste / DRM Fallback</h3>
+          <button class="sm" id="btnUploadSlide">Upload Images</button>
+          <input type="file" id="slideFileInput" accept="image/*" multiple style="display:none">
+        </div>
+        <div class="dropzone" id="slideDrop">
+          <b>Drop screenshots here or press <kbd>Ctrl+V</kbd> anywhere</b>
+          <div class="xs muted">Best fallback when a Canvas video uses DRM that blanks automated capture.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 2: NOTES ==================== -->
+    <section id="tab-notes" class="tab-pane">
+      <div class="card tight np">
+        <div class="row between">
+          <div class="seg" id="notesViewSeg">
+            <button class="active" data-view="slides">Slides + Voice</button>
+            <button data-view="transcript">Voice Transcript Only</button>
+          </div>
+          <div class="row">
+            <label class="chk xs"><input type="checkbox" id="chkShowThumbs" checked> Thumbnails</label>
+            <button class="sm soft" id="btnExtractAllKp">✨ Important Points</button>
+          </div>
+        </div>
+        <div class="row mt-sm">
+          <input id="notesSearch" class="grow" placeholder="Search slides, definitions, voice transcripts…">
+          <button class="sm" id="btnAddManualNote">+ Note</button>
+          <button class="sm" id="btnExportMd">.md</button>
+          <button class="sm" id="btnExportTxt">.txt</button>
+          <button class="sm" id="btnCopyMd">Copy</button>
+          <button class="sm" id="btnPrintPdf">PDF</button>
+        </div>
+        <div id="notesStatus" class="status"></div>
+      </div>
+
+      <!-- Master Important Points Card -->
+      <div id="masterKpWrap"></div>
+
+      <!-- Notes Output -->
+      <div id="notesOut"></div>
+
+      <div class="row between np" style="margin-top:8px">
+        <button class="sm p" id="btnNotesToQuiz">Generate Quiz from Notes →</button>
+        <button class="sm ghost" id="btnClearNotes" style="color:var(--err)">Clear All Notes</button>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 3: PYQ ANALYZER ==================== -->
+    <section id="tab-pyq" class="tab-pane">
+      <!-- Upload Zone -->
+      <div class="card">
+        <div class="row between">
+          <h2>Upload Previous Year &amp; Probable Papers</h2>
+          <span class="pill pyq" id="pyqCountBadge">0 PYQs · 0 Probable</span>
+        </div>
+        <div class="grid3" style="margin-bottom:8px">
+          <label class="fld">Category
+            <select id="upKind">
+              <option value="pyq">PYQ (Past Exam)</option>
+              <option value="probable">Probable / Expected</option>
+            </select>
+          </label>
+          <label class="fld">Year / Paper Label
+            <input id="upLabel" placeholder="e.g., 2025 Final">
+          </label>
+          <label class="fld">Topic (optional)
+            <input id="upTopic" placeholder="Auto-detect">
+          </label>
+        </div>
+        <div class="dropzone" id="pyqDrop">
+          <b>Drop PDF, DOCX, Image, or TXT/CSV papers here</b>
+          <div class="xs muted">Multi-file supported · pure browser DOCX &amp; TXT reader · PDF/Image via AI</div>
+          <input type="file" id="pyqFileInput" multiple accept=".pdf,.docx,image/*,.txt,.md,.csv,.json" style="display:none">
+        </div>
+        <div class="file-chips" id="pyqFileChips"></div>
+        <label class="fld" style="margin-top:8px">Or paste PYQ / probable questions text
+          <textarea id="pyqPaste" rows="3" placeholder="Paste questions here (numbered list, bullets, or raw exam paper text)…"></textarea>
+        </label>
+        <div class="row mt-sm">
+          <button class="p grow" id="btnParsePyq">🤖 Extract &amp; Save Questions</button>
+          <button id="btnAddManualQ">+ Single Q</button>
+          <button class="soft" id="btnRunMatrix">🔄 Analyze &amp; Predict</button>
+        </div>
+        <div id="pyqStatus" class="status"></div>
+      </div>
+
+      <!-- Exam Prediction Dashboard -->
+      <div id="predictionWrap"></div>
+
+      <!-- Cross-Reference Matrix -->
+      <div id="matrixWrap"></div>
+
+      <!-- AI Blueprint -->
+      <div id="blueprintWrap"></div>
+
+      <!-- Full Question Bank -->
+      <div class="card">
+        <div class="row between" style="margin-bottom:8px">
+          <h2 style="margin:0">Question Bank <span class="pill" id="bankCount">0</span></h2>
+          <div class="row">
+            <button class="sm soft" id="btnPracticeBank">Quiz Filtered →</button>
+            <button class="sm ghost" id="btnClearBank" style="color:var(--err)">Clear</button>
+          </div>
+        </div>
+        <div class="row" style="margin-bottom:8px">
+          <input id="bankSearch" class="grow" placeholder="Search questions or topics…">
+          <select id="bankFilterKind">
+            <option value="all">All Sources</option>
+            <option value="pyq">PYQs</option>
+            <option value="probable">Probable</option>
+            <option value="notes">From Notes</option>
+          </select>
+          <select id="bankFilterPrio">
+            <option value="all">All Priority</option>
+            <option value="high">🔥 High</option>
+            <option value="medium">⚡ Medium</option>
+            <option value="low">📘 Low</option>
+          </select>
+        </div>
+        <div id="bankList"></div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 4: QUIZ ==================== -->
+    <section id="tab-quiz" class="tab-pane">
+      <!-- Setup Card -->
+      <div id="quizSetupCard" class="card">
+        <h2>Interactive Quiz (Cited from Slides)</h2>
+        <div class="src-grid" id="quizSrcGrid" style="margin-top:6px">
+          <div class="src-opt on" data-src="notes">
+            <b>📝 From Extracted Notes</b>
+            <small>Strictly uses slide &amp; voice wording</small>
+          </div>
+          <div class="src-opt" data-src="pyq_style">
+            <b>🎯 PYQ-Style from Notes</b>
+            <small>Matches past-paper exam patterns</small>
+          </div>
+          <div class="src-opt" data-src="bank">
+            <b>📚 Uploaded PYQs</b>
+            <small>Drill exact past &amp; probable questions</small>
+          </div>
+          <div class="src-opt" data-src="mixed">
+            <b>⚡ Full Mock Exam</b>
+            <small>PYQs + Probable + Fresh notes Qs</small>
+          </div>
+        </div>
+
+        <div class="grid3" style="margin-top:10px">
+          <label class="fld">Mode
+            <select id="qzMode">
+              <option value="practice">Instant Grading</option>
+              <option value="exam">Timed Exam</option>
+            </select>
+          </label>
+          <label class="fld">Count
+            <select id="qzCount">
+              <option value="5">5 Qs</option>
+              <option value="8" selected>8 Qs</option>
+              <option value="12">12 Qs</option>
+              <option value="20">20 Qs</option>
+            </select>
+          </label>
+          <label class="fld">Timer (Exam mode)
+            <select id="qzTimer">
+              <option value="0">None</option>
+              <option value="5">5 min</option>
+              <option value="10" selected>10 min</option>
+              <option value="20">20 min</option>
+              <option value="30">30 min</option>
+            </select>
+          </label>
+        </div>
+
+        <div style="margin-top:9px">
+          <div class="xs muted" style="font-weight:700;margin-bottom:5px">QUESTION TYPES</div>
+          <div class="row" id="qzTypes">
+            <span class="chip-toggle on" data-t="mcq">✓ MCQ</span>
+            <span class="chip-toggle on" data-t="tf">✓ True / False</span>
+            <span class="chip-toggle on" data-t="fill">✓ Fill-in-Blank</span>
+          </div>
+        </div>
+
+        <div class="row mt">
+          <button class="p lg grow" id="btnStartLocalQuiz" title="Generate instantly from your exact notes with zero API rate limits">⚡ Instant Quiz (Works Always)</button>
+          <button class="lg soft" id="btnStartQuiz" title="Try Gemini/OpenAI first, auto-fallback to Instant Quiz if busy">🤖 AI Quiz</button>
+          <button id="btnResumeQuiz" style="display:none" class="soft">Resume</button>
+        </div>
+        <div id="qzStatus" class="status"></div>
+      </div>
+
+      <!-- Active Quiz Runner -->
+      <div id="quizRunCard" class="card" style="display:none">
+        <div class="row between">
+          <div class="row">
+            <span class="pill brand" id="qrCounter">Q 1 / 8</span>
+            <span class="pill" id="qrType">MCQ</span>
+            <span class="pill notes" id="qrCite" style="display:none"></span>
+          </div>
+          <div class="row">
+            <span class="quiz-timer" id="qrTimer" style="display:none">10:00</span>
+            <button class="sm" id="btnBookmarkQ">☆</button>
+            <button class="sm ghost" id="btnQuitQuiz">Exit</button>
+          </div>
+        </div>
+        <div class="q-progress"><div id="qrProgBar" style="width:0%"></div></div>
+        <div id="qrBody"></div>
+        <div id="qrFeedback"></div>
+        <div class="row between" style="margin-top:12px;padding-top:9px;border-top:1px solid var(--line)">
+          <button class="sm" id="btnPrevQ">← Prev</button>
+          <div class="row">
+            <button class="sm p" id="btnCheckQ" style="display:none">Check Answer</button>
+            <button class="sm p" id="btnNextQ">Next →</button>
+            <button class="sm ok" id="btnSubmitExam" style="display:none">Submit Exam</button>
+          </div>
+        </div>
+        <div class="q-nav" id="qrNav"></div>
+      </div>
+
+      <!-- Quiz Result Card -->
+      <div id="quizResultCard" class="card" style="display:none"></div>
+
+      <!-- Weak-Topic Tracker & Missed Questions -->
+      <div class="card">
+        <div class="row between" style="margin-bottom:7px">
+          <h3 style="margin:0">📊 Weak-Topic Tracker</h3>
+          <div class="row">
+            <span class="pill err" id="missedCountPill">0 missed</span>
+            <button class="sm soft" id="btnRetryMissed" style="display:none">Retry Missed</button>
+          </div>
+        </div>
+        <div id="weakTopicsWrap"></div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 5: PRACTICE ==================== -->
+    <section id="tab-practice" class="tab-pane">
+      <div class="card tight">
+        <div class="row between">
+          <h2>Subjective Exam Practice</h2>
+          <span class="pill ok" id="pracProgressPill">0 / 0 Mastered</span>
+        </div>
+        <div class="small muted" style="margin-bottom:8px">
+          Write answers to <b>2, 5, and 10 Mark</b> questions combining your lecture slides and PYQ patterns. Click <b>Evaluate My Answer</b> to grade strictly against exact slide wording and highlight missing keywords.
+        </div>
+        <div class="row">
+          <button class="sm p" id="btnGenPractice">✨ Generate from Notes + PYQs</button>
+          <button class="sm" id="btnAddPracticeQ">+ Custom Q</button>
+          <select id="pracFilterMarks" style="padding:4px 8px;font-size:12px">
+            <option value="all">All Marks</option>
+            <option value="2">2 Marks</option>
+            <option value="5">5 Marks</option>
+            <option value="10">10 Marks</option>
+          </select>
+          <select id="pracFilterStatus" style="padding:4px 8px;font-size:12px">
+            <option value="all">All Status</option>
+            <option value="review">Needs Review</option>
+            <option value="mastered">Mastered</option>
+          </select>
+        </div>
+        <div id="pracStatus" class="status"></div>
+      </div>
+
+      <div id="pracList"></div>
+    </section>
+  </main>
+
+  <footer class="site-footer np">
+    <b>Canvas Study Studio</b> · 100% browser-private storage (IndexedDB + chrome.storage) · Ctrl+V pastes slides · <button class="link-btn" id="btnLoadSampleFooter">Load GFTN Sample Module</button>
+  </footer>
+</div>
+
+<!-- Reusable Modal -->
+<div class="modal-bg" id="modalBg">
+  <div class="modal" id="modalBody"></div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script src="./app.js?v=8"></script>
+</body>
+</html>
