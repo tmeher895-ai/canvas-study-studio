@@ -418,12 +418,14 @@ const idbSet = (k, v) => new Promise(res => {
 
 const defaultSettings = () => ({
   provider: localStorage.getItem('ss_provider') || 'gemini', // 'gemini' | 'openai' | 'local'
+  audioProvider: localStorage.getItem('ss_audio_provider') || 'auto', // 'auto' | 'groq' | 'gemini' | 'openai' | 'stt'
   quotaMode: localStorage.getItem('ss_quota_mode') || 'smart', // 'smart' | 'full'
   geminiKey: localStorage.getItem('gk') || localStorage.getItem('ss_gemini_key') || '',
   geminiModel: localStorage.getItem('gm') || 'auto',
+  groqKey: localStorage.getItem('ss_groq_key') || '',
   openaiKey: localStorage.getItem('ss_openai_key') || '',
   openaiModel: localStorage.getItem('ss_openai_model') || 'gpt-4o-mini',
-  audioSec: localStorage.getItem('ss_audio_sec') || '12',
+  audioSec: localStorage.getItem('ss_audio_sec') || '120',
   slideSens: localStorage.getItem('ss_slide_sens') || '7',
   speechLang: localStorage.getItem('ss_speech_lang') || 'en-US',
   theme: localStorage.getItem('ss_theme') || 'light'
@@ -440,23 +442,67 @@ let geminiListed = false, gIdx = 0;
 
 function saveCfg(){
   localStorage.setItem('ss_provider', cfg.provider);
+  localStorage.setItem('ss_audio_provider', cfg.audioProvider || 'auto');
   localStorage.setItem('ss_quota_mode', cfg.quotaMode || 'smart');
   localStorage.setItem('gk', cfg.geminiKey);
   localStorage.setItem('ss_gemini_key', cfg.geminiKey);
   localStorage.setItem('gm', cfg.geminiModel);
+  localStorage.setItem('ss_groq_key', cfg.groqKey || '');
   localStorage.setItem('ss_openai_key', cfg.openaiKey);
   localStorage.setItem('ss_openai_model', cfg.openaiModel);
-  localStorage.setItem('ss_audio_sec', cfg.audioSec || '12');
+  localStorage.setItem('ss_audio_sec', cfg.audioSec || '120');
   localStorage.setItem('ss_slide_sens', cfg.slideSens || '7');
   localStorage.setItem('ss_speech_lang', cfg.speechLang || 'en-US');
   localStorage.setItem('ss_theme', cfg.theme);
-  if ($('optAudioSec')) $('optAudioSec').value = cfg.audioSec || '12';
+  if ($('optAudioSec')) $('optAudioSec').value = cfg.audioSec || '120';
   if ($('optSlideSens')) $('optSlideSens').value = cfg.slideSens || '7';
   if ($('optSpeechLang')) $('optSpeechLang').value = cfg.speechLang || 'en-US';
   if (IS_EXT && chrome.storage?.local){
     chrome.storage.local.set({ ss_settings: cfg });
   }
   updateAiStatusBadge();
+  updateQuotaStrip();
+}
+
+function getDailyUsage(){
+  const today = new Date().toISOString().slice(0, 10);
+  try {
+    const raw = JSON.parse(localStorage.getItem('ss_daily_usage') || '{}');
+    if (raw.date === today) return raw;
+  } catch(_){}
+  return { date: today, audio: 0, slide: 0 };
+}
+function trackApiUsage(kind){
+  const u = getDailyUsage();
+  u[kind] = (u[kind] || 0) + 1;
+  try { localStorage.setItem('ss_daily_usage', JSON.stringify(u)); } catch(_){}
+  updateQuotaStrip();
+}
+function activeAudioEngine(){
+  const pref = cfg.audioProvider || 'auto';
+  if (pref === 'stt') return 'stt';
+  if (pref === 'groq' && cfg.groqKey?.trim()) return 'groq';
+  if (pref === 'openai' && cfg.openaiKey?.trim()) return 'openai';
+  if (pref === 'gemini' && cfg.geminiKey?.trim()) return 'gemini';
+  if (cfg.groqKey?.trim()) return 'groq';
+  if (cfg.geminiKey?.trim()) return 'gemini';
+  if (cfg.openaiKey?.trim()) return 'openai';
+  return 'stt';
+}
+function updateQuotaStrip(){
+  const engEl = $('audioEnginePill'), lblEl = $('dailyUsageLbl');
+  if (!engEl || !lblEl) return;
+  const eng = activeAudioEngine();
+  const sec = Number($('optAudioSec')?.value || cfg.audioSec || 120);
+  const labelMap = {
+    groq: 'Audio: Groq Whisper (~8h/day free)',
+    gemini: `Audio: Gemini ${sec>=60?Math.round(sec/60)+'m':sec+'s'} (${Math.ceil(1800/sec)} calls/30m)`,
+    openai: 'Audio: OpenAI Whisper-1',
+    stt: 'Audio: Free Live STT (0 API calls)'
+  };
+  engEl.textContent = labelMap[eng] || labelMap.stt;
+  const u = getDailyUsage();
+  lblEl.textContent = `Today: ${u.audio || 0} audio · ${u.slide || 0} slide calls`;
 }
 
 function hasActiveKey(){
@@ -483,6 +529,7 @@ function updateAiStatusBadge(){
 const emptyState = () => ({
   isSample: false,
   notes: { slides: [], pre: [], masterKp: null },
+  videoHistory: [], // [{ id, title, savedAt, slideCount, voiceCount, durationSec, notes }]
   bank: [],
   practice: [],
   matrix: null,
@@ -493,6 +540,9 @@ const emptyState = () => ({
   bookmarks: [],
   activeQuiz: null
 });
+let activeVideoId = uid('vid');
+let activeVideoStartAt = Date.now();
+let viewingHistId = null;
 let S = emptyState();
 let saveTimer = null;
 
@@ -541,6 +591,7 @@ async function loadState(){
   if (loaded && typeof loaded === 'object'){
     S = { ...emptyState(), ...loaded };
     S.notes = { slides: [], pre: [], masterKp: null, ...(loaded.notes || {}) };
+    S.videoHistory = Array.isArray(loaded.videoHistory) ? loaded.videoHistory : [];
     S.bank = Array.isArray(loaded.bank) ? loaded.bank : [];
     S.practice = Array.isArray(loaded.practice) ? loaded.practice : [];
     S.history = Array.isArray(loaded.history) ? loaded.history : [];
@@ -747,6 +798,25 @@ async function callOpenAI({ system='', text='', media=[], json=false, temperatur
   return (j.choices?.[0]?.message?.content || '').trim();
 }
 
+async function callGroqWhisper(blob, mimeType, termHint=''){
+  const k = (cfg.groqKey || '').trim();
+  if (!k) throw new Error('Paste your free Groq API key in Settings (⚙) first.');
+  const ext = mimeType.includes('wav') ? 'wav' : mimeType.includes('webm') ? 'webm' : mimeType.includes('ogg') ? 'ogg' : mimeType.includes('mpeg') ? 'mp3' : 'm4a';
+  const fd = new FormData();
+  fd.append('file', blob, `lecture.${ext}`);
+  fd.append('model', 'whisper-large-v3-turbo');
+  fd.append('response_format', 'text');
+  const lang = ($('optSpeechLang')?.value || cfg.speechLang || 'en-US').split('-')[0];
+  if (lang) fd.append('language', lang);
+  if (termHint) fd.append('prompt', termHint.slice(0, 220));
+  const r = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+    method: 'POST', headers: { Authorization: `Bearer ${k}` }, body: fd
+  });
+  const txt = await r.text();
+  if (!r.ok) throw new Error(`Groq Whisper HTTP ${r.status}: ${txt.slice(0,180)}`);
+  return txt.trim();
+}
+
 async function callAI(opts){
   if (cfg.provider === 'gemini' && cfg.geminiKey.trim()) return callGemini(opts);
   if (cfg.provider === 'openai' && cfg.openaiKey.trim()) return callOpenAI(opts);
@@ -769,6 +839,7 @@ function switchTab(name){
   document.querySelectorAll('nav.tabs button').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
   document.querySelectorAll('.tab-pane').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
   if (name === 'notes') renderNotes();
+  if (name === 'history') renderHistoryTab();
   if (name === 'pyq') renderPyqTab();
   if (name === 'quiz') { refreshQuizSetup(); renderWeakTopics(); }
   if (name === 'practice') renderPractice();
@@ -787,6 +858,7 @@ function updateAllCounters(){
   const mastN = S.practice.filter(p => p.mastered).length;
   $('tabCntScan').textContent = slN + vN;
   $('tabCntNotes').textContent = slN;
+  if ($('tabCntHist')) $('tabCntHist').textContent = (S.videoHistory || []).length;
   $('tabCntPyq').textContent = pyqN + probN;
   $('tabCntQuiz').textContent = S.missed.length ? `${S.missed.length}!` : S.history.length;
   $('tabCntPrac').textContent = S.practice.length ? `${mastN}/${S.practice.length}` : '0';
@@ -852,14 +924,36 @@ function openSettingsModal(){
     </div>
 
     <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--line)">
+      <div class="xs muted" style="font-weight:700;margin-bottom:6px">UNLIMITED DAILY AUDIO (FOR 10× 30-MIN VIDEOS/DAY)</div>
+      <div class="grid2">
+        <label class="fld">Audio Transcription Engine
+          <select id="sAudioProv">
+            <option value="auto" ${(!cfg.audioProvider||cfg.audioProvider==='auto')?'selected':''}>Auto (Groq if set, else Main Provider)</option>
+            <option value="groq" ${cfg.audioProvider==='groq'?'selected':''}>Groq Whisper Free (~8 hrs/day! Recommended)</option>
+            <option value="gemini" ${cfg.audioProvider==='gemini'?'selected':''}>Gemini Audio (Use 2m/5m chunks below)</option>
+            <option value="openai" ${cfg.audioProvider==='openai'?'selected':''}>OpenAI Whisper-1</option>
+            <option value="stt" ${cfg.audioProvider==='stt'?'selected':''}>Free Unlimited Live STT (0 API calls)</option>
+          </select>
+        </label>
+        <label class="fld">Free Groq API Key (<a href="https://console.groq.com/keys" target="_blank" rel="noopener">Get key ↗</a>)
+          <input id="sGroqKey" type="password" value="${esc(cfg.groqKey || '')}" placeholder="gsk_... (free ~8 hrs audio/day)">
+        </label>
+      </div>
+      <div class="xs muted" style="margin-top:4px">
+        Tip: <b>Gemini</b> + <b>5-min chunks</b> = only <b>6 calls per 30m video</b> (60 calls for 10 videos!). Or add a free <b>Groq key</b> for ~8 hours/day of fast Whisper transcription with zero Gemini audio quota.
+      </div>
+    </div>
+
+    <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--line)">
       <div class="xs muted" style="font-weight:700;margin-bottom:6px">AUDIO &amp; SLIDE CAPTURE DEFAULTS</div>
       <div class="grid3">
         <label class="fld">Audio Chunk
           <select id="sAudioSec">
-            <option value="8" ${cfg.audioSec==='8'?'selected':''}>8s (Fast)</option>
-            <option value="12" ${(!cfg.audioSec||cfg.audioSec==='12')?'selected':''}>12s (Best)</option>
-            <option value="20" ${cfg.audioSec==='20'?'selected':''}>20s (Low Quota)</option>
-            <option value="30" ${cfg.audioSec==='30'?'selected':''}>30s (Minimal)</option>
+            <option value="12" ${cfg.audioSec==='12'?'selected':''}>12s (Live preview)</option>
+            <option value="30" ${cfg.audioSec==='30'?'selected':''}>30s (Balanced)</option>
+            <option value="60" ${cfg.audioSec==='60'?'selected':''}>60s / 1m (30 calls/30m)</option>
+            <option value="120" ${(!cfg.audioSec||cfg.audioSec==='120')?'selected':''}>120s / 2m (15 calls/30m)</option>
+            <option value="300" ${cfg.audioSec==='300'?'selected':''}>300s / 5m (6 calls/30m!)</option>
           </select>
         </label>
         <label class="fld">Slide Sensitivity
@@ -906,9 +1000,11 @@ function openSettingsModal(){
   };
   const syncCfgFromModal = () => {
     cfg.provider = $('sProv').value;
+    cfg.audioProvider = $('sAudioProv').value;
     cfg.quotaMode = $('sQuota').value;
     cfg.geminiKey = $('sGemKey').value.trim();
     cfg.geminiModel = $('sGemModel').value;
+    cfg.groqKey = $('sGroqKey').value.trim();
     cfg.openaiKey = $('sOaiKey').value.trim();
     cfg.openaiModel = $('sOaiModel').value;
     cfg.audioSec = $('sAudioSec').value;
@@ -1156,6 +1252,7 @@ function addSlideFromCanvas(canvas, customLabel=''){
   scheduleSave();
   if (hasActiveKey()){
     addQueueJob(`Slide #${n}`, async () => {
+      trackApiUsage('slide');
       const txt = await callAI({
         system: SYS_SLIDE,
         text: `Transcribe Slide #${n} verbatim. Preserve every heading, bullet, formula, number, and unit. Use Markdown tables when columns are visible.`,
@@ -1187,9 +1284,8 @@ function attachVoiceTranscript(text, label='Audio'){
   scheduleSave();
 }
 
-// Downsample Float32 PCM buffer from native rate (e.g. 48000 Hz) to exact 16000 Hz with box-filter anti-aliasing
-function downsampleTo16k(float32, srcRate){
-  const targetRate = 16000;
+// Downsample Float32 PCM buffer from native rate (e.g. 48000 Hz) to target rate (16kHz short / 12kHz long)
+function downsamplePcm(float32, srcRate, targetRate=16000){
   if (srcRate === targetRate) return float32;
   const ratio = srcRate / targetRate;
   const newLen = Math.round(float32.length / ratio);
@@ -1209,9 +1305,8 @@ function downsampleTo16k(float32, srcRate){
   return out;
 }
 
-// Encode Float32 PCM (16 kHz mono) into a spotless 16-bit PCM WAV Blob
-function encodeWav16k(samples){
-  const sr = 16000;
+// Encode Float32 PCM into a spotless 16-bit PCM WAV Blob
+function encodeWav(samples, sr=16000){
   const buf = new ArrayBuffer(44 + samples.length * 2);
   const dv = new DataView(buf);
   const ws = (off, str) => { for (let i = 0; i < str.length; i++) dv.setUint8(off + i, str.charCodeAt(i)); };
@@ -1340,14 +1435,17 @@ function flushPcmChunk(isFinal=false){
     return;
   }
 
-  // Downsample to 16 kHz mono + prepend 0.7s overlap tail so words aren't clipped across chunks
-  const ds = downsampleTo16k(merged, pcmSampleRate);
-  const withOverlap = new Float32Array(pcmOverlap.length + ds.length);
-  withOverlap.set(pcmOverlap, 0);
-  withOverlap.set(ds, pcmOverlap.length);
-  // Save last 0.7s (11200 samples at 16 kHz) for next chunk
-  const tailLen = Math.min(11200, ds.length);
+  // Use 12 kHz for long chunks (>= 180s) so 5-min WAV stays ~7.2 MB (well under Gemini & Groq limits!)
+  const targetSr = durSec >= 180 ? 12000 : 16000;
+  const ds = downsamplePcm(merged, pcmSampleRate, targetSr);
+  const overlapMatches = pcmOverlap.length && pcmOverlap._sr === targetSr;
+  const baseOverlap = overlapMatches ? pcmOverlap : new Float32Array(0);
+  const withOverlap = new Float32Array(baseOverlap.length + ds.length);
+  withOverlap.set(baseOverlap, 0);
+  withOverlap.set(ds, baseOverlap.length);
+  const tailLen = Math.min(Math.round(targetSr * 0.7), ds.length);
   pcmOverlap = ds.slice(ds.length - tailLen);
+  pcmOverlap._sr = targetSr;
 
   // Peak-normalize quiet lecture audio gently for sharper ASR accuracy
   let maxAbs = 0;
@@ -1360,7 +1458,7 @@ function flushPcmChunk(isFinal=false){
     for (let i = 0; i < withOverlap.length; i++) withOverlap[i] *= gain;
   }
 
-  const wavBlob = encodeWav16k(withOverlap);
+  const wavBlob = encodeWav(withOverlap, targetSr);
   const srcLabel = window.__currentAudioSourceLabel || 'Tab Audio';
   processAudioBlob(wavBlob, 'audio/wav', srcLabel, durSec);
 }
@@ -1406,27 +1504,37 @@ async function blobToBase64(blob){
 
 async function processAudioBlob(blob, mimeType, sourceLabel, durSec){
   const ts = new Date().toLocaleTimeString();
-  if (!hasActiveKey()){
+  const eng = activeAudioEngine();
+  if (eng === 'stt'){
     const box = $('liveTranscriptBox');
     if (box && !speechActive){
-      box.innerHTML = `<span class="pill warn">No AI Key</span> Captured ${durSec}s ${esc(sourceLabel)} (${Math.round(blob.size/1024)} KB WAV) — add a Gemini/OpenAI key in <b>⚙ Settings</b> OR click <b>🗣 Live STT</b> for free transcription.`;
+      box.innerHTML = `<span class="pill warn">0 API Mode</span> Captured ${durSec}s audio — click <b>🗣 Live STT</b> (free unlimited) or add a free <b>Groq key</b> in <b>⚙ Settings</b> (~8 hrs/day!).`;
     }
     return;
   }
-  const b64 = await blobToBase64(blob);
   const termHint = getActiveSlideTermHint();
   const promptText = termHint
     ? `Transcribe all spoken words verbatim. Current slide title (for accurate spelling of technical acronyms ONLY — do NOT invent words not spoken): "${termHint}". Return NO_SPEECH if silent.`
     : 'Transcribe all spoken words verbatim. Return NO_SPEECH only if completely silent.';
-  addQueueJob(`Voice ${ts} (${durSec}s WAV)`, async () => {
-    const txt = await callAI({
-      system: SYS_VOICE,
-      text: promptText,
-      media: [{ mimeType, data: b64 }],
-      temperature: 0
-    });
+  addQueueJob(`Voice ${ts} (${durSec}s · ${eng.toUpperCase()})`, async () => {
+    trackApiUsage('audio');
+    let txt = '';
+    if (eng === 'groq'){
+      txt = await callGroqWhisper(blob, mimeType, termHint);
+    } else if (eng === 'openai'){
+      const b64 = await blobToBase64(blob);
+      txt = await callOpenAI({ text: termHint, media: [{ mimeType, data: b64 }] });
+    } else {
+      const b64 = await blobToBase64(blob);
+      txt = await callGemini({
+        system: SYS_VOICE,
+        text: promptText,
+        media: [{ mimeType, data: b64 }],
+        temperature: 0
+      });
+    }
     if (txt && !/^NO_SPEECH$/i.test(txt.trim())){
-      attachVoiceTranscript(txt, sourceLabel);
+      attachVoiceTranscript(txt, `${sourceLabel} · ${eng}`);
     }
   });
 }
@@ -1447,6 +1555,70 @@ function teardownAudioOnly(){
   $('audioMeter').style.width = '0%';
 }
 
+// ============================================================
+// VIDEO SESSION ARCHIVING (NEVER MERGE NEW VIDEO INTO OLD ONE!)
+// ============================================================
+function hasRealActiveNotes(){
+  return !S.isSample && (S.notes.slides.length > 0 || S.notes.pre.length > 0);
+}
+function defaultVideoTitle(){
+  const inp = ($('inpVideoTitle')?.value || '').trim();
+  if (inp) return inp;
+  const firstSl = S.notes.slides[0]?.text || '';
+  const cleanHead = !isPlaceholderSlideText(firstSl)
+    ? firstSl.split('\n')[0].replace(/^#+\s*/, '').replace(/\*\*/g, '').trim().slice(0, 46)
+    : '';
+  const stamp = new Date().toLocaleString([], { month:'short', day:'numeric', hour:'2-digit', minute:'2-digit' });
+  return cleanHead ? `${cleanHead} (${stamp})` : `Video Session — ${stamp}`;
+}
+function archiveCurrentVideo({ clearActive=false, silent=false }={}){
+  if (!hasRealActiveNotes()){
+    if (clearActive){
+      S.notes = { slides: [], pre: [], masterKp: null };
+      activeVideoId = uid('vid');
+      activeVideoStartAt = Date.now();
+      if ($('inpVideoTitle')) $('inpVideoTitle').value = '';
+      lastSig = pendSig = null;
+      renderNotes(); scheduleSave();
+    }
+    return null;
+  }
+  const snap = {
+    id: activeVideoId,
+    title: defaultVideoTitle(),
+    savedAt: new Date().toLocaleString(),
+    slideCount: S.notes.slides.length,
+    voiceCount: totalVoiceCount(),
+    durationSec: Math.max(1, Math.round((Date.now() - activeVideoStartAt) / 1000)),
+    notes: JSON.parse(JSON.stringify(S.notes))
+  };
+  S.videoHistory = Array.isArray(S.videoHistory) ? S.videoHistory : [];
+  const existIdx = S.videoHistory.findIndex(v => v.id === activeVideoId);
+  if (existIdx >= 0) S.videoHistory[existIdx] = snap;
+  else S.videoHistory.unshift(snap);
+
+  if (clearActive){
+    S.notes = { slides: [], pre: [], masterKp: null };
+    activeVideoId = uid('vid');
+    activeVideoStartAt = Date.now();
+    if ($('inpVideoTitle')) $('inpVideoTitle').value = '';
+    lastSig = pendSig = null;
+    if ($('sessionSavedBanner')) $('sessionSavedBanner').classList.add('hidden');
+  }
+  scheduleSave();
+  updateAllCounters();
+  renderNotes();
+  if (!silent) toast(`Saved "${snap.title}" (${snap.slideCount} slides, ${snap.voiceCount} voice) to History!`);
+  return snap;
+}
+function startFreshVideoSession(){
+  const saved = archiveCurrentVideo({ clearActive: true, silent: true });
+  $('sessionSavedBanner')?.classList.add('hidden');
+  if (saved) toast(`Archived "${saved.title}" — ready for Slide #1!`);
+  else toast('Ready for new video starting at Slide #1!');
+  renderAll();
+}
+
 function stopAllScanning(){
   isScanning = false;
   clearInterval(scanTimer); scanTimer = null;
@@ -1459,11 +1631,34 @@ function stopAllScanning(){
     $('audioTrackBadge').className = 'pill';
     $('audioTrackBadge').textContent = '🔇 Audio idle';
   }
-  sayText('scanStatus', 'Scan stopped. Queued items continue finishing above.', 'ok');
+  // Automatically save the completed video into History so nothing is ever lost!
+  const saved = archiveCurrentVideo({ clearActive: false, silent: true });
+  if (saved && $('sessionSavedBanner')){
+    $('sessionSavedMsg').innerHTML = `✅ Saved <b>"${esc(saved.title)}"</b> (${saved.slideCount} slides · ${saved.voiceCount} voice) to <b>History</b>. Your next video will start fresh at <b>Slide #1</b>.`;
+    $('sessionSavedBanner').classList.remove('hidden');
+  }
+  sayText('scanStatus', saved
+    ? `Scan stopped & saved to History (${saved.slideCount} slides · ${saved.voiceCount} voice).`
+    : 'Scan stopped. Queued items continue finishing above.', 'ok');
+  renderHistoryTab();
 }
 
 $('btnStartScan').onclick = async () => {
   if (isScanning) return stopAllScanning();
+  // Archive previous video & reset Notes to Slide #1 before starting a NEW video!
+  if ($('optFreshVideo')?.checked !== false && hasRealActiveNotes()){
+    const prev = archiveCurrentVideo({ clearActive: true, silent: true });
+    if (prev) toast(`Saved "${prev.title}" to History — new video starts at Slide #1!`);
+  } else if (S.isSample){
+    S = emptyState();
+    activeVideoId = uid('vid');
+    activeVideoStartAt = Date.now();
+    renderAll();
+  } else if (!S.notes.slides.length && !S.notes.pre.length){
+    activeVideoId = uid('vid');
+    activeVideoStartAt = Date.now();
+  }
+  $('sessionSavedBanner')?.classList.add('hidden');
   if (!navigator.mediaDevices?.getDisplayMedia){
     return sayText('scanStatus', '⚠ Screen capture unavailable in this view. Open directly in Chrome or use Upload Video / Ctrl+V.', 'err');
   }
@@ -1485,14 +1680,11 @@ $('btnStartScan').onclick = async () => {
   scanTimer = setInterval(handleVideoTick, 1400);
   scanStream.getVideoTracks()[0].onended = stopAllScanning;
 
-  // Automatically start free Speech-to-Text reminder if no API key & audio shared
-  if (!hasActiveKey() && hasAudio && !speechActive){
-    sayText('scanStatus', 'Scanning video + audio! Tip: Add a Gemini key in ⚙ Settings for AI audio transcription, or click 🗣 Live STT (free, no key).', 'warn');
-  } else {
-    sayText('scanStatus', hasAudio
-      ? `Scanning live! Slides + ${Math.round(getChunkMs()/1000)}s audio chunks auto-transcribing.`
-      : 'Scanning slides only — see yellow warning above to enable voice transcription.', hasAudio ? 'ok' : 'warn');
-  }
+  const eng = activeAudioEngine();
+  sayText('scanStatus', hasAudio
+    ? `Scanning Slide #1+! Audio: ${eng === 'groq' ? 'Groq Whisper (~8h/day free)' : eng === 'stt' ? 'Free Live STT' : `${Math.round(getChunkMs()/1000)}s chunks (${eng})`}.`
+    : 'Scanning slides only — see yellow warning above to enable voice transcription.', hasAudio ? 'ok' : 'warn');
+  updateQuotaStrip();
 };
 
 $('btnSnapNow').onclick = async () => {
@@ -1640,14 +1832,27 @@ $('btnExtAutoScan').onclick = () => {
     clearInterval(extScanTimer); extScanTimer = null;
     $('btnExtAutoScan').textContent = '🪟 Auto-Scan Active Canvas Tab';
     $('btnExtAutoScan').classList.remove('r');
+    const saved = archiveCurrentVideo({ clearActive: false, silent: true });
+    if (saved && $('sessionSavedBanner')){
+      $('sessionSavedMsg').innerHTML = `✅ Saved <b>"${esc(saved.title)}"</b> (${saved.slideCount} slides · ${saved.voiceCount} voice) to <b>History</b>.`;
+      $('sessionSavedBanner').classList.remove('hidden');
+    }
+    renderHistoryTab();
     return;
   }
+  if ($('optFreshVideo')?.checked !== false && hasRealActiveNotes()){
+    const prev = archiveCurrentVideo({ clearActive: true, silent: true });
+    if (prev) toast(`Saved "${prev.title}" to History — new video starts at Slide #1!`);
+  } else if (S.isSample){
+    S = emptyState(); activeVideoId = uid('vid'); activeVideoStartAt = Date.now(); renderAll();
+  }
+  $('sessionSavedBanner')?.classList.add('hidden');
   lastSig = null;
   extCaptureVisibleTab();
   extScanTimer = setInterval(extCaptureVisibleTab, 2500);
   $('btnExtAutoScan').textContent = '■ Stop Tab Auto-Scan';
   $('btnExtAutoScan').classList.add('r');
-  sayText('scanStatus', 'Auto-scanning active Canvas tab every 2.5s (skips duplicate slides)!', 'ok');
+  sayText('scanStatus', 'Auto-scanning active Canvas tab from Slide #1 (skips duplicate slides)!', 'ok');
 };
 $('btnExtPullCC').onclick = () => {
   chrome.runtime.sendMessage({ type: 'PULL_CANVAS_CAPTIONS' }, resp => {
@@ -3081,11 +3286,144 @@ document.addEventListener('keydown', e => {
 });
 
 // ============================================================
+// TAB 3: VIDEO HISTORY (ALL COMPLETED VIDEOS, SLIDES & AUDIO)
+// ============================================================
+function buildVideoMarkdown(vObj){
+  const n = vObj.notes || { slides: [], pre: [], masterKp: null };
+  let md = `# ${vObj.title}\n_Saved: ${vObj.savedAt} · ${vObj.slideCount} slides · ${vObj.voiceCount} voice notes_\n\n`;
+  if (n.masterKp) md += `## Exact Important Points\n\n${n.masterKp}\n\n---\n\n`;
+  if (n.pre?.length) md += `## Pre-Slide Audio Transcript\n\n` + n.pre.map(v => `> 🎙 [${v.time}] ${v.text}`).join('\n') + '\n\n';
+  md += (n.slides || []).map(sl => {
+    let s = `## Slide #${sl.n} (${sl.time})\n\n${sl.text}\n`;
+    if (sl.kp) s += `\n### Key Points (Slide #${sl.n})\n\n${sl.kp}\n`;
+    if (sl.voice?.length) s += `\n` + sl.voice.map(v => `> 🎙 [${v.time}] ${v.text}`).join('\n') + '\n';
+    return s;
+  }).join('\n---\n\n');
+  return md;
+}
+
+function renderHistoryTab(){
+  updateAllCounters();
+  const listEl = $('histVideoList');
+  if (!listEl) return;
+  const arr = Array.isArray(S.videoHistory) ? S.videoHistory : [];
+  $('histCountPill').textContent = `${arr.length} Video${arr.length===1?'':'s'}`;
+  const qStr = ($('histSearch')?.value || '').toLowerCase().trim();
+  const filtered = qStr ? arr.filter(v => {
+    if ((v.title || '').toLowerCase().includes(qStr)) return true;
+    const allTxt = (v.notes?.pre || []).map(x => x.text).join(' ') + ' ' +
+      (v.notes?.slides || []).map(s => s.text + ' ' + (s.voice || []).map(x => x.text).join(' ')).join(' ');
+    return allTxt.toLowerCase().includes(qStr);
+  }) : arr;
+
+  listEl.innerHTML = filtered.length ? filtered.map(v => {
+    const isOpen = viewingHistId === v.id;
+    const detailHtml = isOpen ? `<div class="hist-detail">
+      ${v.notes?.masterKp ? `<div class="kp-box" style="margin-bottom:8px"><b class="xs" style="color:var(--brand-t)">⭐ Important Points</b><div class="md">${renderMD(v.notes.masterKp)}</div></div>` : ''}
+      ${(v.notes?.pre || []).length ? `<div class="voice-list" style="border-top:none;padding-top:0;margin-bottom:8px">${v.notes.pre.map(x => `<div class="voice-item"><div><span class="vt">🎙 ${esc(x.time)}</span>${esc(x.text)}</div></div>`).join('')}</div>` : ''}
+      ${(v.notes?.slides || []).map(sl => `<div class="card tight" style="margin-bottom:7px">
+        <div class="row between"><span class="pill notes">Slide #${sl.n}</span><span class="xs muted">${esc(sl.time)}</span></div>
+        ${sl.img ? `<img class="slide-img" src="${esc(sl.img)}" alt="Slide #${sl.n}" style="max-height:220px">` : ''}
+        <div class="md" style="margin-top:4px">${renderMD(sl.text)}</div>
+        ${sl.voice?.length ? `<div class="voice-list">${sl.voice.map(x => `<div class="voice-item"><div><span class="vt">🎙 ${esc(x.time)}</span>${esc(x.text)}</div></div>`).join('')}</div>` : ''}
+      </div>`).join('')}
+    </div>` : '';
+    return `<div class="hist-card ${isOpen?'viewing':''}">
+      <div class="row between">
+        <div style="min-width:0;flex:1">
+          <div style="font-weight:800;font-size:13.5px">${esc(v.title)}</div>
+          <div class="xs muted">${esc(v.savedAt)} · ${fmtTime(v.durationSec || 0)}</div>
+        </div>
+        <div class="row">
+          <span class="pill notes">${v.slideCount} slides</span>
+          <span class="pill voice">${v.voiceCount} voice</span>
+        </div>
+      </div>
+      <div class="row mt-sm">
+        <button class="sm p" data-hact="view" data-hid="${esc(v.id)}">${isOpen ? 'Hide Notes' : '👁 View Notes & Audio'}</button>
+        <button class="sm soft" data-hact="load" data-hid="${esc(v.id)}">↩ Load Active</button>
+        <button class="sm" data-hact="rename" data-hid="${esc(v.id)}">✎ Rename</button>
+        <button class="sm" data-hact="export" data-hid="${esc(v.id)}">⬇ .md</button>
+        <button class="sm ghost" data-hact="del" data-hid="${esc(v.id)}" style="margin-left:auto;color:var(--err)">✕</button>
+      </div>
+      ${detailHtml}
+    </div>`;
+  }).join('') : `<div class="card empty"><b>No archived videos yet</b>When you stop scanning a video (or click <b>Save &amp; New Video</b>), all slides, notes, and voice transcripts are saved here automatically while your next video starts fresh at <b>Slide #1</b>.</div>`;
+
+  // Past Quiz Attempts
+  const qHist = S.history || [];
+  if ($('histQuizCount')) $('histQuizCount').textContent = qHist.length;
+  if ($('histQuizList')){
+    $('histQuizList').innerHTML = qHist.length ? qHist.slice(0, 20).map(h => {
+      const pct = h.maxScore ? Math.round((h.score / h.maxScore) * 100) : 0;
+      return `<div class="qlog-item"><span><b>${esc(h.label)}</b> · ${esc(h.date)}</span><span class="pill ${pct>=70?'ok':pct>=45?'warn':'err'}">${h.score}/${h.maxScore} (${pct}%)</span></div>`;
+    }).join('') : `<div class="xs muted">No quiz attempts yet.</div>`;
+  }
+}
+
+$('histSearch')?.addEventListener('input', renderHistoryTab);
+$('btnHistSaveCurrent')?.addEventListener('click', () => {
+  const s = archiveCurrentVideo({ clearActive: true });
+  if (s) renderHistoryTab();
+  else toast('No active notes to archive right now.');
+});
+$('btnHistClearAll')?.addEventListener('click', () => {
+  if (!confirm('Delete ALL archived video sessions from History?')) return;
+  S.videoHistory = []; viewingHistId = null; renderHistoryTab(); scheduleSave();
+});
+$('histVideoList')?.addEventListener('click', e => {
+  const b = e.target.closest('button[data-hact]');
+  if (!b) return;
+  const act = b.dataset.hact, hid = b.dataset.hid;
+  const item = (S.videoHistory || []).find(v => v.id === hid);
+  if (!item) return;
+  if (act === 'view'){
+    viewingHistId = viewingHistId === hid ? null : hid;
+    renderHistoryTab();
+  } else if (act === 'load'){
+    if (hasRealActiveNotes() && activeVideoId !== item.id){
+      archiveCurrentVideo({ clearActive: false, silent: true });
+    }
+    S.isSample = false;
+    S.notes = JSON.parse(JSON.stringify(item.notes || { slides:[], pre:[], masterKp:null }));
+    activeVideoId = item.id;
+    activeVideoStartAt = Date.now();
+    if ($('inpVideoTitle')) $('inpVideoTitle').value = item.title;
+    renderAll(); switchTab('notes'); toast(`Loaded "${item.title}" into Notes!`);
+  } else if (act === 'rename'){
+    const next = prompt('Rename video session:', item.title);
+    if (next && next.trim()){ item.title = next.trim(); renderHistoryTab(); scheduleSave(); }
+  } else if (act === 'export'){
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([buildVideoMarkdown(item)], { type: 'text/markdown' }));
+    a.download = `${(item.title || 'video-notes').toLowerCase().replace(/[^a-z0-9]+/g,'-').slice(0,40)}.md`;
+    a.click();
+  } else if (act === 'del'){
+    if (confirm(`Delete "${item.title}" from History?`)){
+      S.videoHistory = S.videoHistory.filter(v => v.id !== hid);
+      if (viewingHistId === hid) viewingHistId = null;
+      renderHistoryTab(); scheduleSave();
+    }
+  }
+});
+
+$('btnArchiveNow')?.addEventListener('click', startFreshVideoSession);
+$('btnStartNextFresh')?.addEventListener('click', startFreshVideoSession);
+$('btnOpenHistoryBanner')?.addEventListener('click', () => switchTab('history'));
+$('btnNotesSaveNew')?.addEventListener('click', startFreshVideoSession);
+$('btnOpenAudioSettings')?.addEventListener('click', openSettingsModal);
+$('optAudioSec')?.addEventListener('change', () => { cfg.audioSec = $('optAudioSec').value; saveCfg(); });
+$('optSlideSens')?.addEventListener('change', () => { cfg.slideSens = $('optSlideSens').value; saveCfg(); });
+$('optSpeechLang')?.addEventListener('change', () => { cfg.speechLang = $('optSpeechLang').value; saveCfg(); });
+
+// ============================================================
 // INIT
 // ============================================================
 function renderAll(){
   updateAllCounters();
+  updateQuotaStrip();
   renderNotes();
+  renderHistoryTab();
   renderPyqTab();
   refreshQuizSetup();
   renderWeakTopics();
@@ -3095,7 +3433,7 @@ function renderAll(){
 (async () => {
   await loadState();
   applyTheme(cfg.theme);
-  if ($('optAudioSec')) $('optAudioSec').value = cfg.audioSec || '12';
+  if ($('optAudioSec')) $('optAudioSec').value = cfg.audioSec || '120';
   if ($('optSlideSens')) $('optSlideSens').value = cfg.slideSens || '7';
   if ($('optSpeechLang')) $('optSpeechLang').value = cfg.speechLang || 'en-US';
   renderAll();
