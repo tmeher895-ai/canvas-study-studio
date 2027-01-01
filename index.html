@@ -43,6 +43,7 @@ if ((location.hostname === 'localhost' || location.hostname === '127.0.0.1') && 
       <nav class="tabs" id="navTabs" role="tablist">
         <button class="active" data-tab="scan" role="tab"><span class="ti">📡</span><span>Scan</span><span class="cnt" id="tabCntScan">0</span></button>
         <button data-tab="notes" role="tab"><span class="ti">📝</span><span>Notes</span><span class="cnt" id="tabCntNotes">0</span></button>
+        <button data-tab="history" role="tab"><span class="ti">🗂</span><span>History</span><span class="cnt" id="tabCntHist">0</span></button>
         <button data-tab="pyq" role="tab"><span class="ti">🎯</span><span>PYQ</span><span class="cnt" id="tabCntPyq">0</span></button>
         <button data-tab="quiz" role="tab"><span class="ti">❓</span><span>Quiz</span><span class="cnt" id="tabCntQuiz">0</span></button>
         <button data-tab="practice" role="tab"><span class="ti">✍️</span><span>Practice</span><span class="cnt" id="tabCntPrac">0</span></button>
@@ -110,6 +111,32 @@ if ((location.hostname === 'localhost' || location.hostname === '127.0.0.1') && 
           </div>
         </div>
 
+        <div class="row mt-sm">
+          <label class="fld grow">Video Session Title (optional)
+            <input id="inpVideoTitle" placeholder="e.g., GFTN Lecture 3 (auto-named if blank)">
+          </label>
+        </div>
+        <div class="row mt-sm" style="justify-content:space-between">
+          <label class="chk xs"><input type="checkbox" id="optFreshVideo" checked> Start new video fresh at <b>Slide #1</b> (archives previous video to History)</label>
+          <button class="sm ghost" id="btnArchiveNow" title="Save current video to History &amp; clear Notes to Slide #1">🗂 Save &amp; New Video</button>
+        </div>
+
+        <!-- Session Saved Banner -->
+        <div id="sessionSavedBanner" class="banner ok hidden" style="margin-top:8px">
+          <div class="b-msg" id="sessionSavedMsg"></div>
+          <div class="row">
+            <button class="sm p" id="btnStartNextFresh">🆕 Next Video (Slide #1)</button>
+            <button class="sm" id="btnOpenHistoryBanner">🗂 Open History</button>
+          </div>
+        </div>
+
+        <!-- Quota Status Strip -->
+        <div class="quota-bar" id="quotaStrip">
+          <span class="pill notes" id="audioEnginePill">Audio: 2m Quota-Saver</span>
+          <span class="muted" id="dailyUsageLbl">Today: 0 audio · 0 slide API calls</span>
+          <button class="sm ghost" id="btnOpenAudioSettings" style="margin-left:auto;padding:2px 6px">⚙ Unlimited Audio</button>
+        </div>
+
         <div id="scanStatus" class="status"></div>
 
         <!-- Live Transcription Queue Log -->
@@ -127,10 +154,11 @@ if ((location.hostname === 'localhost' || location.hostname === '127.0.0.1') && 
           <div class="grid3" style="margin-top:6px">
             <label class="fld">Audio Chunk Interval
               <select id="optAudioSec">
-                <option value="8">Every 8s (Fastest)</option>
-                <option value="12" selected>Every 12s (Recommended)</option>
-                <option value="20">Every 20s</option>
-                <option value="30">Every 30s</option>
+                <option value="12">Every 12s (Live preview — high quota)</option>
+                <option value="30">Every 30s (Balanced)</option>
+                <option value="60">Every 60s / 1m (30 calls / 30m video)</option>
+                <option value="120" selected>Every 120s / 2m (15 calls / 30m video — Best)</option>
+                <option value="300">Every 300s / 5m (6 calls / 30m video — 10 vids/day!)</option>
               </select>
             </label>
             <label class="fld">Slide Sensitivity
@@ -225,9 +253,37 @@ if ((location.hostname === 'localhost' || location.hostname === '127.0.0.1') && 
       <div id="notesOut"></div>
 
       <div class="row between np" style="margin-top:8px">
-        <button class="sm p" id="btnNotesToQuiz">Generate Quiz from Notes →</button>
+        <div class="row">
+          <button class="sm p" id="btnNotesToQuiz">Generate Quiz from Notes →</button>
+          <button class="sm soft" id="btnNotesSaveNew">🗂 Save to History &amp; Start Slide #1</button>
+        </div>
         <button class="sm ghost" id="btnClearNotes" style="color:var(--err)">Clear All Notes</button>
       </div>
+    </section>
+
+    <!-- ==================== TAB 3: HISTORY (ALL COMPLETED VIDEOS) ==================== -->
+    <section id="tab-history" class="tab-pane">
+      <div class="card tight">
+        <div class="row between">
+          <h2>🗂 Completed Video History</h2>
+          <span class="pill brand" id="histCountPill">0 Videos</span>
+        </div>
+        <div class="small muted" style="margin-bottom:8px">
+          Every stopped or finished video is archived here with <b>all slides, thumbnails, verbatim notes, key points, and voice transcripts</b> — so each new video starts cleanly from <b>Slide #1</b>.
+        </div>
+        <div class="row">
+          <input id="histSearch" class="grow" placeholder="Search past video titles, slides, or spoken transcripts…">
+          <button class="sm soft" id="btnHistSaveCurrent">+ Archive Current</button>
+          <button class="sm ghost" id="btnHistClearAll" style="color:var(--err)">Clear All</button>
+        </div>
+      </div>
+
+      <div id="histVideoList"></div>
+
+      <details class="card tight" id="histQuizDetails" style="margin-top:10px">
+        <summary>📊 Past Quiz Attempts (<span id="histQuizCount">0</span>)</summary>
+        <div id="histQuizList" style="margin-top:8px"></div>
+      </details>
     </section>
 
     <!-- ==================== TAB 3: PYQ ANALYZER ==================== -->
@@ -460,6 +516,6 @@ if ((location.hostname === 'localhost' || location.hostname === '127.0.0.1') && 
 </div>
 <div class="toast" id="toast"></div>
 
-<script src="./app.js?v=8"></script>
+<script src="./app.js?v=9"></script>
 </body>
 </html>
