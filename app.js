@@ -616,35 +616,68 @@ async function listGeminiModels(){
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error?.message || `HTTP ${r.status}`);
   const ok = (j.models || [])
-    .filter(m => (m.supportedGenerationMethods || []).includes('generateContent') && /gemini/i.test(m.name) && !/image|tts|live|embed|robot|computer|learnlm|vision-old|thinking-exp/i.test(m.name))
+    .filter(m =>
+      (m.supportedGenerationMethods || []).includes('generateContent') &&
+      /^models\/gemini-/i.test(m.name) &&
+      !/omni|image|tts|live|embed|robot|computer|learnlm|vision-old|thinking-exp|audio-dialog|realtime|exp-/i.test(m.name)
+    )
     .map(m => m.name.replace('models/', ''));
-  const score = n => (/2\.5-flash$/.test(n) ? 0 : /flash-latest$/.test(n) ? 1 : /2\.0-flash$/.test(n) ? 2 : /flash/.test(n) ? 3 : /2\.5-pro/.test(n) ? 4 : 5) + (/preview|exp/.test(n) ? 10 : 0) + (/lite/.test(n) ? 2 : 0);
+  const score = n => (
+    /gemini-2\.5-flash$/.test(n) ? 0 :
+    /gemini-2\.5-flash-lite$/.test(n) ? 1 :
+    /gemini-2\.0-flash$/.test(n) ? 2 :
+    /gemini-2\.0-flash-lite$/.test(n) ? 3 :
+    /gemini-flash-latest$/.test(n) ? 4 :
+    /flash/.test(n) ? 5 :
+    /2\.5-pro/.test(n) ? 7 : 8
+  ) + (/preview|exp/.test(n) ? 10 : 0);
   ok.sort((a,b) => score(a)-score(b) || a.length-b.length);
   if (!ok.length) throw new Error('No Gemini text/multimodal models found for this key.');
-  discoveredGeminiModels = ok.slice(0, 12);
+  discoveredGeminiModels = ok.slice(0, 10);
   geminiListed = true;
   gIdx = 0;
   return discoveredGeminiModels;
 }
 
-// Track per-model 429 cooldowns so we stop wasting requests on exhausted free-tier models
+// Persisted per-model cooldowns (models returning limit: 0 are skipped for 24h automatically!)
 const modelCooldowns = new Map();
+try {
+  const savedCd = JSON.parse(localStorage.getItem('ss_model_cooldowns') || '{}');
+  const now = Date.now();
+  Object.entries(savedCd).forEach(([k, exp]) => { if (Number(exp) > now) modelCooldowns.set(k, Number(exp)); });
+} catch(_){}
+function setModelCooldown(model, ms){
+  modelCooldowns.set(model, Date.now() + ms);
+  try {
+    const obj = {};
+    const now = Date.now();
+    modelCooldowns.forEach((exp, k) => { if (exp > now) obj[k] = exp; });
+    localStorage.setItem('ss_model_cooldowns', JSON.stringify(obj));
+  } catch(_){}
+}
+function shortApiErr(msg){
+  const s = String(msg || '').replace(/https?:\/\/\S+/g, '').replace(/\s+/g, ' ').trim();
+  if (/limit:\s*0\b/i.test(s)) return 'Free-tier quota exhausted (limit 0) — switch model or use Free Groq / Local mode';
+  if (/quota|rate.?limit|429/i.test(s)) return 'Gemini free quota reached — try again shortly or use Free Groq / Local mode';
+  if (/api key/i.test(s)) return 'Invalid Gemini API key. Check ⚙ Settings.';
+  return s.slice(0, 120) || 'AI request failed.';
+}
 
 async function callGemini({ system='', text='', media=[], json=false, temperature=0.1, maxTokens=16384, onStatus=()=>{}, fastFail=false }){
   const k = cfg.geminiKey.trim();
   if (!k) throw new Error('Paste your Gemini API key in Settings (⚙) first.');
-  // Helper to build prioritized, deduplicated live model list
+  // Helper to build prioritized, deduplicated live model list (never pick omni / limit:0 models!)
   const buildModelList = () => {
     const raw = [
       ...(cfg.geminiModel && cfg.geminiModel !== 'auto' ? [cfg.geminiModel] : []),
-      ...discoveredGeminiModels,
       'gemini-2.5-flash',
       'gemini-2.5-flash-lite',
       'gemini-2.0-flash',
       'gemini-2.0-flash-lite',
-      'gemini-flash-latest'
+      'gemini-flash-latest',
+      ...discoveredGeminiModels
     ];
-    const uniq = [...new Set(raw.filter(Boolean))];
+    const uniq = [...new Set(raw.filter(m => m && !/omni|tts|live|embed|image/i.test(m)))];
     const now = Date.now();
     const ready = uniq.filter(m => (modelCooldowns.get(m) || 0) <= now);
     return ready.length ? ready : uniq;
@@ -726,26 +759,28 @@ async function callGemini({ system='', text='', media=[], json=false, temperatur
     }
     if (r.status === 429 || r.status === 503){
       rateLimitHits++;
+      const isZeroLimit = /limit:\s*0\b/i.test(msg);
       const retrySec = parseFloat((msg.match(/retry in ([\d.]+)s/) || [])[1]) || 45;
-      modelCooldowns.set(model, Date.now() + Math.min(120, Math.max(20, retrySec)) * 1000);
+      // Models returning limit: 0 on Free Tier are skipped for 24 hours automatically!
+      setModelCooldown(model, isZeroLimit ? (24 * 60 * 60 * 1000) : (Math.min(180, Math.max(30, retrySec)) * 1000));
       modelList = buildModelList();
       const nextReady = modelList.find(m => !tried.has(m));
       if (nextReady){
-        onStatus(`${model} busy — switching to ${nextReady}…`, 'warn');
+        onStatus(`${model} quota full — switching to ${nextReady}…`, 'warn');
         await sleep(250);
         continue;
       }
       if (fastFail) break;
-      const waitSec = Math.min(10, retrySec);
+      const waitSec = Math.min(8, retrySec);
       onStatus(`All Gemini models busy — retrying in ${Math.ceil(waitSec)}s…`, 'warn');
       await sleep(waitSec * 1000);
       continue;
     }
     if (r.status === 400 && /api key/i.test(msg)) throw new Error('Invalid Gemini API key. Check Settings (⚙).');
-    if (r.status === 403) throw new Error(`API key permission error: ${msg}`);
-    throw new Error(lastErr);
+    if (r.status === 403) throw new Error(`API key permission error: ${shortApiErr(msg)}`);
+    throw new Error(shortApiErr(msg));
   }
-  throw new Error(rateLimitHits ? `Gemini quota busy (${lastErr})` : (lastErr || 'No Gemini model responded.'));
+  throw new Error(rateLimitHits ? shortApiErr(lastErr) : shortApiErr(lastErr || 'No Gemini model responded.'));
 }
 
 async function callOpenAI({ system='', text='', media=[], json=false, temperature=0.1 }){
@@ -2176,18 +2211,33 @@ $('btnExtractAllKp').onclick = async () => {
   const raw = compileAllNotesText();
   if (!raw.trim()) return sayText('notesStatus', '⚠ Capture or add notes first.', 'warn');
   const btn = $('btnExtractAllKp'); btn.disabled = true;
-  if (hasActiveKey()){
+  const runLocalKp = () => S.notes.slides
+    .map(sl => {
+      const cleanBody = slideCleanText(sl);
+      return cleanBody ? extractLocalKeyPoints(cleanBody, `Slide #${sl.n}`) : '';
+    })
+    .filter(Boolean)
+    .join('\n');
+
+  if (hasActiveKey() && cfg.quotaMode === 'full'){
     say('notesStatus', '<span class="spinner"></span> Compiling exact important points…');
     try {
+      trackApiUsage('slide');
       S.notes.masterKp = await callAI({
         system: 'You are a zero-hallucination exam-notes compiler. Copy exact definitions, numbers, formulas, and speaker-emphasized points with (Slide #X) citations.',
-        text: `Build a concise Markdown "Exact Important Points" sheet using ONLY these notes:\n\n${raw.slice(0, 100000)}`
+        text: `Build a concise Markdown "Exact Important Points" sheet using ONLY these notes:\n\n${raw.slice(0, 100000)}`,
+        fastFail: true
       });
       sayText('notesStatus', '✅ Exact important points compiled!', 'ok');
-    } catch(e){ sayText('notesStatus', '⚠ ' + e.message, 'err'); }
+    } catch(e){
+      S.notes.masterKp = runLocalKp();
+      sayText('notesStatus', `⚡ ${shortApiErr(e.message)} — extracted key points locally instead!`, 'warn');
+    }
   } else {
-    S.notes.masterKp = S.notes.slides.map(sl => extractLocalKeyPoints(sl.text + '\n' + (sl.voice||[]).map(v=>v.text).join('\n'), `Slide #${sl.n}`)).filter(Boolean).join('\n');
-    sayText('notesStatus', '✅ Extracted key points locally (add API key in ⚙ for AI synthesis).', 'ok');
+    S.notes.masterKp = runLocalKp();
+    sayText('notesStatus', S.notes.masterKp
+      ? '✅ Extracted exact key points locally (saves your Gemini quota!).'
+      : 'No readable slide or voice text found yet — finish transcribing slides/audio first.', S.notes.masterKp ? 'ok' : 'warn');
   }
   btn.disabled = false; renderNotes(); scheduleSave();
 };
